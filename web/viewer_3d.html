@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3D BFF Universe</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0a0a0a; overflow: hidden; font-family: 'SF Mono', 'Fira Code', monospace; }
+  canvas#three { display: block; }
+
+  #hud {
+    position: fixed; top: 16px; left: 16px;
+    color: #aaa; font-size: 13px; line-height: 1.7;
+    pointer-events: none; z-index: 10;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+  }
+  #hud .val { color: #fff; }
+
+  #controls {
+    position: fixed; bottom: 16px; left: 16px;
+    color: #555; font-size: 11px; line-height: 1.6;
+    pointer-events: none; z-index: 10;
+  }
+  #controls b { color: #888; }
+
+  #status {
+    position: fixed; top: 16px; right: 16px;
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #333; z-index: 10;
+    transition: background 0.3s;
+  }
+  #status.connected { background: #4ade80; }
+  #status.disconnected { background: #f87171; }
+
+  #mode-label {
+    position: fixed; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    color: #fff; font-size: 22px; opacity: 0;
+    pointer-events: none; z-index: 20;
+    text-shadow: 0 2px 8px rgba(0,0,0,0.9);
+    transition: opacity 0.3s;
+  }
+
+  /* 2D slice detail panel */
+  #slice-panel {
+    position: fixed; right: 16px; bottom: 56px;
+    background: rgba(10, 10, 16, 0.85);
+    border: 1px solid #333;
+    border-radius: 4px;
+    padding: 8px;
+    z-index: 15;
+    display: none;
+  }
+  #slice-panel.visible { display: block; }
+  #slice-panel canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+  #slice-label {
+    color: #888; font-size: 11px; margin-bottom: 4px;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="three"></canvas>
+
+<div id="hud">
+  epoch <span class="val" id="epoch">0</span><br>
+  <span class="val" id="eps">0</span> epochs/s<br>
+  <span class="val" id="grid-info">-</span><br>
+  <span id="slice-info"></span>
+  <span id="visible-info"></span>
+</div>
+
+<div id="controls">
+  drag to orbit · scroll to zoom · shift+drag to pan<br>
+  <b>Z</b>/<b>X</b> slice Y layer · <b>A</b> show all · <b>S</b> toggle 2D detail<br>
+  <b>T</b>/<b>Shift+T</b> raise/lower visibility threshold
+</div>
+
+<div id="status"></div>
+<div id="mode-label"></div>
+
+<div id="slice-panel">
+  <div id="slice-label">slice Y=0</div>
+  <canvas id="slice-canvas"></canvas>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ── Config (received from server) ─────────────────────────────────────
+
+let gridW = 0, gridH = 0, gridD = 0, numPrograms = 0, tapeSize = 64;
+let isOpcode = new Uint8Array(256);   // lookup: isOpcode[byte] → 0 or 1
+let colorLUT = null;                   // Uint8Array[256*3] — RGB per byte value
+
+// ── Precomputed rainbow LUT for content-hash coloring ─────────────────
+
+const RAINBOW = new Uint8Array(256 * 3);
+{
+  for (let i = 0; i < 256; i++) {
+    const h = i / 256;
+    const s = 0.85, l = 0.55;
+    // HSL → RGB
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs((h * 6) % 2 - 1));
+    const m = l - c / 2;
+    const hp = h * 6;
+    let r, g, b;
+    if (hp < 1)      { r = c; g = x; b = 0; }
+    else if (hp < 2) { r = x; g = c; b = 0; }
+    else if (hp < 3) { r = 0; g = c; b = x; }
+    else if (hp < 4) { r = 0; g = x; b = c; }
+    else if (hp < 5) { r = x; g = 0; b = c; }
+    else              { r = c; g = 0; b = x; }
+    RAINBOW[i * 3]     = ((r + m) * 255) | 0;
+    RAINBOW[i * 3 + 1] = ((g + m) * 255) | 0;
+    RAINBOW[i * 3 + 2] = ((b + m) * 255) | 0;
+  }
+}
+
+// ── 3D scene state ────────────────────────────────────────────────────
+
+let mesh = null;
+let alphaThreshold = 0.05;
+let sliceMode = false;
+let sliceY = 0;
+let showSlicePanel = true;
+let latestTapes = null;       // raw Uint8Array of all tapes
+const dummy = new THREE.Object3D();
+const color = new THREE.Color();
+let cellCoords = null;        // Int32Array, 3 per cell (x, y, z)
+
+// ── Three.js setup ────────────────────────────────────────────────────
+
+const threeCanvas = document.getElementById('three');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x06060c);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 500);
+camera.position.set(30, 25, 30);
+
+const renderer = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.sortObjects = false;
+
+const controls = new OrbitControls(camera, threeCanvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 5;
+controls.maxDistance = 200;
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+dirLight.position.set(20, 30, 20);
+scene.add(dirLight);
+scene.add(new THREE.DirectionalLight(0x4466aa, 0.3).translateX(-15));
+
+// ── Instanced mesh ───────────────────────────────────────────────────
+
+function initMesh(w, h, d, n) {
+  const geo = new THREE.BoxGeometry(0.75, 0.75, 0.75);
+  const mat = new THREE.MeshPhongMaterial({
+    transparent: true,
+    depthWrite: false,
+    shininess: 60,
+  });
+
+  mesh = new THREE.InstancedMesh(geo, mat, n);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+  const halfW = (w - 1) / 2, halfH = (h - 1) / 2, halfD = (d - 1) / 2;
+  mesh.userData.positions = new Float32Array(n * 3);
+  cellCoords = new Int32Array(n * 3);
+
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      for (let z = 0; z < d; z++) {
+        const idx = (x * h + y) * d + z;
+        const px = x - halfW, py = y - halfH, pz = z - halfD;
+        dummy.position.set(px, py, pz);
+        dummy.scale.set(0, 0, 0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(idx, dummy.matrix);
+        mesh.setColorAt(idx, new THREE.Color(0));
+        mesh.userData.positions[idx * 3] = px;
+        mesh.userData.positions[idx * 3 + 1] = py;
+        mesh.userData.positions[idx * 3 + 2] = pz;
+        cellCoords[idx * 3] = x;
+        cellCoords[idx * 3 + 1] = y;
+        cellCoords[idx * 3 + 2] = z;
+      }
+    }
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+
+  // Bounding wireframe
+  const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(w, h, d));
+  scene.add(new THREE.LineSegments(edges,
+    new THREE.LineBasicMaterial({ color: 0x222233, transparent: true, opacity: 0.5 })));
+
+  const maxDim = Math.max(w, h, d);
+  camera.position.set(maxDim * 1.4, maxDim * 1.0, maxDim * 1.4);
+  controls.target.set(0, 0, 0);
+  sliceY = Math.floor(h / 2);
+}
+
+// ── Per-cell computation (runs client-side) ───────────────────────────
+
+// Reusable buffer for byte counting
+const _counts = new Int32Array(256);
+
+function tapeHash(tapes, offset, size) {
+  // FNV-1a hash
+  let h = 2166136261;
+  for (let i = 0; i < size; i++) {
+    h ^= tapes[offset + i];
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function tapeStructure(tapes, offset, size) {
+  // Top-2 byte frequency ratio — measures how non-uniform the tape is
+  _counts.fill(0);
+  for (let i = 0; i < size; i++) _counts[tapes[offset + i]]++;
+
+  let best = 0, second = 0;
+  for (let b = 0; b < 256; b++) {
+    const c = _counts[b];
+    if (c > best) { second = best; best = c; }
+    else if (c > second) second = c;
+  }
+  const top2 = (best + second) / size;
+  return Math.max(0, (top2 - 0.08) / 0.92);
+}
+
+// ── Update 3D cubes from raw tape data ────────────────────────────────
+
+function update3D(tapes) {
+  if (!mesh) return;
+  const n = numPrograms;
+  const positions = mesh.userData.positions;
+  let visibleCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    const off = i * tapeSize;
+    const hash = tapeHash(tapes, off, tapeSize);
+    const structure = tapeStructure(tapes, off, tapeSize);
+
+    // Hash → hue via rainbow LUT
+    const hueIdx = hash & 0xFF;
+    const r = RAINBOW[hueIdx * 3] / 255;
+    const g = RAINBOW[hueIdx * 3 + 1] / 255;
+    const b = RAINBOW[hueIdx * 3 + 2] / 255;
+
+    // Structure → visibility
+    const alpha = Math.max(0, Math.min(1, (structure - 0.12) * 3.5));
+    const visible = alpha >= alphaThreshold;
+
+    // Slice filter
+    let show = visible;
+    if (sliceMode && cellCoords) {
+      show = show && (cellCoords[i * 3 + 1] === sliceY);
+    }
+
+    color.setRGB(r, g, b);
+    mesh.setColorAt(i, color);
+
+    dummy.position.set(positions[i*3], positions[i*3+1], positions[i*3+2]);
+    if (show) {
+      const s = 0.3 + alpha * 0.7;
+      dummy.scale.set(s, s, s);
+      visibleCount++;
+    } else {
+      dummy.scale.set(0, 0, 0);
+    }
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.instanceColor.needsUpdate = true;
+  document.getElementById('visible-info').textContent = `${visibleCount} / ${n} visible`;
+}
+
+// ── 2D slice detail panel ─────────────────────────────────────────────
+
+const sliceCanvas = document.getElementById('slice-canvas');
+const sliceCtx = sliceCanvas.getContext('2d');
+let sliceImageData = null;
+
+function updateSlicePanel(tapes) {
+  if (!colorLUT || !showSlicePanel) return;
+
+  // Slice = all cells with y == sliceY
+  // Cell indexing: idx = (x * gridH + y) * gridD + z
+  // For a given y=sliceY: iterate x in [0,gridW), z in [0,gridD)
+  // Each tape is 8x8 pixels (tape_size must be 64)
+
+  const cellPx = 8;
+  const cellGap = 1;
+  const cellTotal = cellPx + cellGap;
+  const canvasW = gridW * cellTotal;
+  const canvasH = gridD * cellTotal;
+
+  if (sliceCanvas.width !== canvasW || sliceCanvas.height !== canvasH) {
+    sliceCanvas.width = canvasW;
+    sliceCanvas.height = canvasH;
+    // Scale for visibility — each native pixel becomes 3 CSS pixels
+    const scale = Math.max(2, Math.min(4, Math.floor(400 / Math.max(canvasW, canvasH))));
+    sliceCanvas.style.width = (canvasW * scale) + 'px';
+    sliceCanvas.style.height = (canvasH * scale) + 'px';
+    sliceImageData = sliceCtx.createImageData(canvasW, canvasH);
+  }
+
+  const pixels = sliceImageData.data;
+  // Fill with dark gray (gap color)
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = 30; pixels[i+1] = 30; pixels[i+2] = 30; pixels[i+3] = 255;
+  }
+
+  for (let x = 0; x < gridW; x++) {
+    for (let z = 0; z < gridD; z++) {
+      const cellIdx = (x * gridH + sliceY) * gridD + z;
+      const tapeOff = cellIdx * tapeSize;
+
+      // Render 8x8 tape into the canvas
+      for (let ty = 0; ty < 8; ty++) {
+        for (let tx = 0; tx < 8; tx++) {
+          const byteVal = tapes[tapeOff + ty * 8 + tx];
+          const lutOff = byteVal * 3;
+          const r = colorLUT[lutOff], g = colorLUT[lutOff+1], b = colorLUT[lutOff+2];
+
+          const px = x * cellTotal + tx;
+          const py = z * cellTotal + ty;
+          const pOff = (py * canvasW + px) * 4;
+          pixels[pOff] = r;
+          pixels[pOff+1] = g;
+          pixels[pOff+2] = b;
+          pixels[pOff+3] = 255;
+        }
+      }
+    }
+  }
+
+  sliceCtx.putImageData(sliceImageData, 0, 0);
+  document.getElementById('slice-label').textContent = `slice Y=${sliceY}/${gridH-1}  (${gridW}x${gridD} tapes)`;
+}
+
+// ── Process incoming frame ────────────────────────────────────────────
+
+function processFrame(buffer) {
+  // Header: epoch (u32) + numPrograms (u32) = 8 bytes
+  const tapes = new Uint8Array(buffer, 8);
+  latestTapes = tapes;
+  update3D(tapes);
+  if (showSlicePanel) updateSlicePanel(tapes);
+}
+
+function reapply() {
+  if (!latestTapes) return;
+  update3D(latestTapes);
+  if (showSlicePanel) updateSlicePanel(latestTapes);
+}
+
+// ── Websocket ─────────────────────────────────────────────────────────
+
+const statusEl = document.getElementById('status');
+const epochEl = document.getElementById('epoch');
+const epsEl = document.getElementById('eps');
+const gridInfoEl = document.getElementById('grid-info');
+const sliceInfoEl = document.getElementById('slice-info');
+const slicePanelEl = document.getElementById('slice-panel');
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => { statusEl.className = 'connected'; };
+
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      const msg = JSON.parse(e.data);
+      if (msg.type === 'config') {
+        gridW = msg.gridW; gridH = msg.gridH; gridD = msg.gridD;
+        numPrograms = msg.numPrograms;
+        tapeSize = msg.tapeSize;
+
+        // Build opcode lookup
+        isOpcode.fill(0);
+        for (const op of msg.opcodes) isOpcode[op] = 1;
+
+        // Build flat color LUT (256 * 3 bytes)
+        colorLUT = new Uint8Array(256 * 3);
+        for (let i = 0; i < 256; i++) {
+          colorLUT[i*3]   = msg.colorLUT[i][0];
+          colorLUT[i*3+1] = msg.colorLUT[i][1];
+          colorLUT[i*3+2] = msg.colorLUT[i][2];
+        }
+
+        gridInfoEl.textContent = `${gridW} x ${gridH} x ${gridD} = ${numPrograms}`;
+        initMesh(gridW, gridH, gridD, numPrograms);
+        slicePanelEl.classList.toggle('visible', showSlicePanel);
+      } else if (msg.type === 'stats') {
+        epochEl.textContent = msg.epoch.toLocaleString();
+        epsEl.textContent = msg.eps;
+      }
+    } else {
+      processFrame(e.data);
+    }
+  };
+
+  ws.onclose = () => {
+    statusEl.className = 'disconnected';
+    setTimeout(connect, 2000);
+  };
+  ws.onerror = () => ws.close();
+}
+connect();
+
+// ── Flash label ───────────────────────────────────────────────────────
+
+let flashTimeout = null;
+function flash(text) {
+  const el = document.getElementById('mode-label');
+  el.textContent = text;
+  el.style.opacity = 1;
+  clearTimeout(flashTimeout);
+  flashTimeout = setTimeout(() => { el.style.opacity = 0; }, 1200);
+}
+
+// ── Keyboard ──────────────────────────────────────────────────────────
+
+function updateSliceHUD() {
+  sliceInfoEl.textContent = sliceMode ? `slice Y=${sliceY}/${gridH-1}` : '';
+}
+
+document.addEventListener('keydown', (e) => {
+  switch (e.key.toLowerCase()) {
+    case 'z':
+      sliceMode = true;
+      sliceY = Math.max(0, sliceY - 1);
+      updateSliceHUD();
+      flash(`slice Y=${sliceY}`);
+      reapply();
+      break;
+    case 'x':
+      sliceMode = true;
+      sliceY = Math.min(gridH - 1, sliceY + 1);
+      updateSliceHUD();
+      flash(`slice Y=${sliceY}`);
+      reapply();
+      break;
+    case 'a':
+      sliceMode = false;
+      updateSliceHUD();
+      flash('all layers');
+      reapply();
+      break;
+    case 's':
+      showSlicePanel = !showSlicePanel;
+      slicePanelEl.classList.toggle('visible', showSlicePanel);
+      flash(showSlicePanel ? 'slice detail ON' : 'slice detail OFF');
+      if (showSlicePanel && latestTapes) updateSlicePanel(latestTapes);
+      break;
+    case 't':
+      if (e.shiftKey) {
+        alphaThreshold = Math.max(0, alphaThreshold - 0.02);
+      } else {
+        alphaThreshold = Math.min(1, alphaThreshold + 0.02);
+      }
+      flash(`threshold ${alphaThreshold.toFixed(2)}`);
+      reapply();
+      break;
+  }
+});
+
+// ── Render loop ───────────────────────────────────────────────────────
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+</script>
+</body>
+</html>
