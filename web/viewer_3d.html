@@ -6,7 +6,6 @@
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #0a0a0a; overflow: hidden; font-family: 'SF Mono', 'Fira Code', monospace; }
-  canvas#three { display: block; }
 
   #hud {
     position: fixed; top: 16px; left: 16px;
@@ -40,53 +39,24 @@
     text-shadow: 0 2px 8px rgba(0,0,0,0.9);
     transition: opacity 0.3s;
   }
-
-  /* 2D slice detail panel */
-  #slice-panel {
-    position: fixed; right: 16px; bottom: 56px;
-    background: rgba(10, 10, 16, 0.85);
-    border: 1px solid #333;
-    border-radius: 4px;
-    padding: 8px;
-    z-index: 15;
-    display: none;
-  }
-  #slice-panel.visible { display: block; }
-  #slice-panel canvas {
-    image-rendering: pixelated;
-    image-rendering: crisp-edges;
-  }
-  #slice-label {
-    color: #888; font-size: 11px; margin-bottom: 4px;
-    text-align: center;
-  }
 </style>
 </head>
 <body>
-
-<canvas id="three"></canvas>
 
 <div id="hud">
   epoch <span class="val" id="epoch">0</span><br>
   <span class="val" id="eps">0</span> epochs/s<br>
   <span class="val" id="grid-info">-</span><br>
   <span id="slice-info"></span>
-  <span id="visible-info"></span>
 </div>
 
 <div id="controls">
   drag to orbit · scroll to zoom · shift+drag to pan<br>
-  <b>Z</b>/<b>X</b> slice Y layer · <b>A</b> show all · <b>S</b> toggle 2D detail<br>
-  <b>T</b>/<b>Shift+T</b> raise/lower visibility threshold
+  <b>Z</b>/<b>X</b> slice Y layer · <b>A</b> show all
 </div>
 
 <div id="status"></div>
 <div id="mode-label"></div>
-
-<div id="slice-panel">
-  <div id="slice-label">slice Y=0</div>
-  <canvas id="slice-canvas"></canvas>
-</div>
 
 <script type="importmap">
 {
@@ -101,283 +71,188 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-// ── Config (received from server) ─────────────────────────────────────
+// ── Config ────────────────────────────────────────────────────────────
 
 let gridW = 0, gridH = 0, gridD = 0, numPrograms = 0, tapeSize = 64;
-let isOpcode = new Uint8Array(256);   // lookup: isOpcode[byte] → 0 or 1
-let colorLUT = null;                   // Uint8Array[256*3] — RGB per byte value
+let isOpcode = new Uint8Array(256);
+let colorLUT = null;  // Uint8Array[256*3]
 
-// ── Precomputed rainbow LUT for content-hash coloring ─────────────────
+// ── Voxel layout constants ────────────────────────────────────────────
+// Each program = 4x4x4 voxels.  Programs are spaced with a gap between them.
+const TAPE_SIDE = 4;          // 4^3 = 64
+const VOXEL_SIZE = 0.18;      // world-space size of each voxel cube
+const PROGRAM_GAP = 0.4;      // gap between adjacent programs (in world units)
+// Total world-space size of one program block:
+const PROGRAM_SPAN = TAPE_SIDE * VOXEL_SIZE + PROGRAM_GAP;
 
-const RAINBOW = new Uint8Array(256 * 3);
-{
-  for (let i = 0; i < 256; i++) {
-    const h = i / 256;
-    const s = 0.85, l = 0.55;
-    // HSL → RGB
-    const c = (1 - Math.abs(2 * l - 1)) * s;
-    const x = c * (1 - Math.abs((h * 6) % 2 - 1));
-    const m = l - c / 2;
-    const hp = h * 6;
-    let r, g, b;
-    if (hp < 1)      { r = c; g = x; b = 0; }
-    else if (hp < 2) { r = x; g = c; b = 0; }
-    else if (hp < 3) { r = 0; g = c; b = x; }
-    else if (hp < 4) { r = 0; g = x; b = c; }
-    else if (hp < 5) { r = x; g = 0; b = c; }
-    else              { r = c; g = 0; b = x; }
-    RAINBOW[i * 3]     = ((r + m) * 255) | 0;
-    RAINBOW[i * 3 + 1] = ((g + m) * 255) | 0;
-    RAINBOW[i * 3 + 2] = ((b + m) * 255) | 0;
-  }
-}
-
-// ── 3D scene state ────────────────────────────────────────────────────
+// ── State ─────────────────────────────────────────────────────────────
 
 let mesh = null;
-let alphaThreshold = 0.05;
+let totalVoxels = 0;
 let sliceMode = false;
 let sliceY = 0;
-let showSlicePanel = true;
-let latestTapes = null;       // raw Uint8Array of all tapes
+let latestTapes = null;
 const dummy = new THREE.Object3D();
 const color = new THREE.Color();
-let cellCoords = null;        // Int32Array, 3 per cell (x, y, z)
+
+// Per-voxel metadata: which program it belongs to, and the program's grid Y coord
+let voxelProgramY = null;  // Int32Array[totalVoxels]
 
 // ── Three.js setup ────────────────────────────────────────────────────
 
-const threeCanvas = document.getElementById('three');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x06060c);
 
-const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 500);
-camera.position.set(30, 25, 30);
-
-const renderer = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true });
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.sortObjects = false;
+document.body.appendChild(renderer.domElement);
 
-const controls = new OrbitControls(camera, threeCanvas);
+const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.minDistance = 5;
-controls.maxDistance = 200;
+controls.maxDistance = 500;
 
-scene.add(new THREE.AmbientLight(0xffffff, 0.7));
-const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
-dirLight.position.set(20, 30, 20);
+scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(30, 50, 30);
 scene.add(dirLight);
-scene.add(new THREE.DirectionalLight(0x4466aa, 0.3).translateX(-15));
 
-// ── Instanced mesh ───────────────────────────────────────────────────
+// ── Build instanced mesh ──────────────────────────────────────────────
+
+// Pre-compute the world-space position of every voxel (program grid pos + byte offset)
+// Voxel index layout:
+//   For program (px, py, pz), byte index b (0..63):
+//     bx = b & 3, by = (b >> 2) & 3, bz = (b >> 4) & 3
+//     voxelIdx = programIdx * 64 + b
+//     world pos = program origin + (bx, by, bz) * VOXEL_SIZE
+
+let voxelPositions = null;  // Float32Array[totalVoxels * 3]
 
 function initMesh(w, h, d, n) {
-  const geo = new THREE.BoxGeometry(0.75, 0.75, 0.75);
-  const mat = new THREE.MeshPhongMaterial({
-    transparent: true,
-    depthWrite: false,
-    shininess: 60,
-  });
+  totalVoxels = n * 64;
+  const geo = new THREE.BoxGeometry(VOXEL_SIZE * 0.9, VOXEL_SIZE * 0.9, VOXEL_SIZE * 0.9);
+  const mat = new THREE.MeshPhongMaterial({ shininess: 40 });
 
-  mesh = new THREE.InstancedMesh(geo, mat, n);
+  mesh = new THREE.InstancedMesh(geo, mat, totalVoxels);
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
-  const halfW = (w - 1) / 2, halfH = (h - 1) / 2, halfD = (d - 1) / 2;
-  mesh.userData.positions = new Float32Array(n * 3);
-  cellCoords = new Int32Array(n * 3);
+  voxelPositions = new Float32Array(totalVoxels * 3);
+  voxelProgramY = new Int32Array(totalVoxels);
 
-  for (let x = 0; x < w; x++) {
-    for (let y = 0; y < h; y++) {
-      for (let z = 0; z < d; z++) {
-        const idx = (x * h + y) * d + z;
-        const px = x - halfW, py = y - halfH, pz = z - halfD;
-        dummy.position.set(px, py, pz);
-        dummy.scale.set(0, 0, 0);
-        dummy.updateMatrix();
-        mesh.setMatrixAt(idx, dummy.matrix);
-        mesh.setColorAt(idx, new THREE.Color(0));
-        mesh.userData.positions[idx * 3] = px;
-        mesh.userData.positions[idx * 3 + 1] = py;
-        mesh.userData.positions[idx * 3 + 2] = pz;
-        cellCoords[idx * 3] = x;
-        cellCoords[idx * 3 + 1] = y;
-        cellCoords[idx * 3 + 2] = z;
-      }
-    }
-  }
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.instanceColor.needsUpdate = true;
-  scene.add(mesh);
+  // Center the whole grid
+  const halfW = (w - 1) / 2 * PROGRAM_SPAN;
+  const halfH = (h - 1) / 2 * PROGRAM_SPAN;
+  const halfD = (d - 1) / 2 * PROGRAM_SPAN;
 
-  // Bounding wireframe
-  const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(w, h, d));
-  scene.add(new THREE.LineSegments(edges,
-    new THREE.LineBasicMaterial({ color: 0x222233, transparent: true, opacity: 0.5 })));
+  for (let px = 0; px < w; px++) {
+    for (let py = 0; py < h; py++) {
+      for (let pz = 0; pz < d; pz++) {
+        const progIdx = (px * h + py) * d + pz;
+        // Program origin (corner of its 4x4x4 block)
+        const ox = px * PROGRAM_SPAN - halfW;
+        const oy = py * PROGRAM_SPAN - halfH;
+        const oz = pz * PROGRAM_SPAN - halfD;
 
-  const maxDim = Math.max(w, h, d);
-  camera.position.set(maxDim * 1.4, maxDim * 1.0, maxDim * 1.4);
-  controls.target.set(0, 0, 0);
-  sliceY = Math.floor(h / 2);
-}
+        for (let b = 0; b < 64; b++) {
+          const bx = b & 3;
+          const by = (b >> 2) & 3;
+          const bz = (b >> 4) & 3;
+          const vi = progIdx * 64 + b;
 
-// ── Per-cell computation (runs client-side) ───────────────────────────
-
-// Reusable buffer for byte counting
-const _counts = new Int32Array(256);
-
-function tapeHash(tapes, offset, size) {
-  // FNV-1a hash
-  let h = 2166136261;
-  for (let i = 0; i < size; i++) {
-    h ^= tapes[offset + i];
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h;
-}
-
-function tapeStructure(tapes, offset, size) {
-  // Top-2 byte frequency ratio — measures how non-uniform the tape is
-  _counts.fill(0);
-  for (let i = 0; i < size; i++) _counts[tapes[offset + i]]++;
-
-  let best = 0, second = 0;
-  for (let b = 0; b < 256; b++) {
-    const c = _counts[b];
-    if (c > best) { second = best; best = c; }
-    else if (c > second) second = c;
-  }
-  const top2 = (best + second) / size;
-  return Math.max(0, (top2 - 0.08) / 0.92);
-}
-
-// ── Update 3D cubes from raw tape data ────────────────────────────────
-
-function update3D(tapes) {
-  if (!mesh) return;
-  const n = numPrograms;
-  const positions = mesh.userData.positions;
-  let visibleCount = 0;
-
-  for (let i = 0; i < n; i++) {
-    const off = i * tapeSize;
-    const hash = tapeHash(tapes, off, tapeSize);
-    const structure = tapeStructure(tapes, off, tapeSize);
-
-    // Hash → hue via rainbow LUT
-    const hueIdx = hash & 0xFF;
-    const r = RAINBOW[hueIdx * 3] / 255;
-    const g = RAINBOW[hueIdx * 3 + 1] / 255;
-    const b = RAINBOW[hueIdx * 3 + 2] / 255;
-
-    // Structure → visibility
-    const alpha = Math.max(0, Math.min(1, (structure - 0.12) * 3.5));
-    const visible = alpha >= alphaThreshold;
-
-    // Slice filter
-    let show = visible;
-    if (sliceMode && cellCoords) {
-      show = show && (cellCoords[i * 3 + 1] === sliceY);
-    }
-
-    color.setRGB(r, g, b);
-    mesh.setColorAt(i, color);
-
-    dummy.position.set(positions[i*3], positions[i*3+1], positions[i*3+2]);
-    if (show) {
-      const s = 0.3 + alpha * 0.7;
-      dummy.scale.set(s, s, s);
-      visibleCount++;
-    } else {
-      dummy.scale.set(0, 0, 0);
-    }
-    dummy.updateMatrix();
-    mesh.setMatrixAt(i, dummy.matrix);
-  }
-
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.instanceColor.needsUpdate = true;
-  document.getElementById('visible-info').textContent = `${visibleCount} / ${n} visible`;
-}
-
-// ── 2D slice detail panel ─────────────────────────────────────────────
-
-const sliceCanvas = document.getElementById('slice-canvas');
-const sliceCtx = sliceCanvas.getContext('2d');
-let sliceImageData = null;
-
-function updateSlicePanel(tapes) {
-  if (!colorLUT || !showSlicePanel) return;
-
-  // Slice = all cells with y == sliceY
-  // Cell indexing: idx = (x * gridH + y) * gridD + z
-  // For a given y=sliceY: iterate x in [0,gridW), z in [0,gridD)
-  // Each tape is 8x8 pixels (tape_size must be 64)
-
-  const cellPx = 8;
-  const cellGap = 1;
-  const cellTotal = cellPx + cellGap;
-  const canvasW = gridW * cellTotal;
-  const canvasH = gridD * cellTotal;
-
-  if (sliceCanvas.width !== canvasW || sliceCanvas.height !== canvasH) {
-    sliceCanvas.width = canvasW;
-    sliceCanvas.height = canvasH;
-    // Scale for visibility — each native pixel becomes 3 CSS pixels
-    const scale = Math.max(2, Math.min(4, Math.floor(400 / Math.max(canvasW, canvasH))));
-    sliceCanvas.style.width = (canvasW * scale) + 'px';
-    sliceCanvas.style.height = (canvasH * scale) + 'px';
-    sliceImageData = sliceCtx.createImageData(canvasW, canvasH);
-  }
-
-  const pixels = sliceImageData.data;
-  // Fill with dark gray (gap color)
-  for (let i = 0; i < pixels.length; i += 4) {
-    pixels[i] = 30; pixels[i+1] = 30; pixels[i+2] = 30; pixels[i+3] = 255;
-  }
-
-  for (let x = 0; x < gridW; x++) {
-    for (let z = 0; z < gridD; z++) {
-      const cellIdx = (x * gridH + sliceY) * gridD + z;
-      const tapeOff = cellIdx * tapeSize;
-
-      // Render 8x8 tape into the canvas
-      for (let ty = 0; ty < 8; ty++) {
-        for (let tx = 0; tx < 8; tx++) {
-          const byteVal = tapes[tapeOff + ty * 8 + tx];
-          const lutOff = byteVal * 3;
-          const r = colorLUT[lutOff], g = colorLUT[lutOff+1], b = colorLUT[lutOff+2];
-
-          const px = x * cellTotal + tx;
-          const py = z * cellTotal + ty;
-          const pOff = (py * canvasW + px) * 4;
-          pixels[pOff] = r;
-          pixels[pOff+1] = g;
-          pixels[pOff+2] = b;
-          pixels[pOff+3] = 255;
+          voxelPositions[vi * 3]     = ox + bx * VOXEL_SIZE;
+          voxelPositions[vi * 3 + 1] = oy + by * VOXEL_SIZE;
+          voxelPositions[vi * 3 + 2] = oz + bz * VOXEL_SIZE;
+          voxelProgramY[vi] = py;
         }
       }
     }
   }
 
-  sliceCtx.putImageData(sliceImageData, 0, 0);
-  document.getElementById('slice-label').textContent = `slice Y=${sliceY}/${gridH-1}  (${gridW}x${gridD} tapes)`;
+  // Initial state: all hidden
+  dummy.scale.set(0, 0, 0);
+  dummy.updateMatrix();
+  for (let i = 0; i < totalVoxels; i++) {
+    mesh.setMatrixAt(i, dummy.matrix);
+    mesh.setColorAt(i, color.setRGB(0, 0, 0));
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.instanceColor.needsUpdate = true;
+
+  scene.add(mesh);
+
+  // Camera
+  const span = Math.max(w, h, d) * PROGRAM_SPAN;
+  camera.position.set(span * 0.8, span * 0.6, span * 0.8);
+  controls.target.set(0, 0, 0);
+  sliceY = Math.floor(h / 2);
+}
+
+// ── Update voxels from raw tape data ──────────────────────────────────
+
+function updateVoxels(tapes) {
+  if (!mesh || !colorLUT) return;
+
+  const n = numPrograms;
+  for (let prog = 0; prog < n; prog++) {
+    const tapeOff = prog * 64;
+
+    for (let b = 0; b < 64; b++) {
+      const vi = prog * 64 + b;
+      const byteVal = tapes[tapeOff + b];
+      const isOp = isOpcode[byteVal];
+
+      // Slice filter: hide entire programs outside the slice
+      let show = isOp;
+      if (sliceMode) {
+        show = show && (voxelProgramY[vi] === sliceY);
+      }
+
+      if (show) {
+        const lr = colorLUT[byteVal * 3]     / 255;
+        const lg = colorLUT[byteVal * 3 + 1] / 255;
+        const lb = colorLUT[byteVal * 3 + 2] / 255;
+        color.setRGB(lr, lg, lb);
+        mesh.setColorAt(vi, color);
+
+        dummy.position.set(
+          voxelPositions[vi * 3],
+          voxelPositions[vi * 3 + 1],
+          voxelPositions[vi * 3 + 2]
+        );
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(vi, dummy.matrix);
+      } else {
+        dummy.scale.set(0, 0, 0);
+        dummy.position.set(
+          voxelPositions[vi * 3],
+          voxelPositions[vi * 3 + 1],
+          voxelPositions[vi * 3 + 2]
+        );
+        dummy.updateMatrix();
+        mesh.setMatrixAt(vi, dummy.matrix);
+      }
+    }
+  }
+
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.instanceColor.needsUpdate = true;
 }
 
 // ── Process incoming frame ────────────────────────────────────────────
 
 function processFrame(buffer) {
-  // Header: epoch (u32) + numPrograms (u32) = 8 bytes
-  const tapes = new Uint8Array(buffer, 8);
+  const tapes = new Uint8Array(buffer, 8);  // skip 8-byte header
   latestTapes = tapes;
-  update3D(tapes);
-  if (showSlicePanel) updateSlicePanel(tapes);
+  updateVoxels(tapes);
 }
 
 function reapply() {
-  if (!latestTapes) return;
-  update3D(latestTapes);
-  if (showSlicePanel) updateSlicePanel(latestTapes);
+  if (latestTapes) updateVoxels(latestTapes);
 }
 
 // ── Websocket ─────────────────────────────────────────────────────────
@@ -387,7 +262,6 @@ const epochEl = document.getElementById('epoch');
 const epsEl = document.getElementById('eps');
 const gridInfoEl = document.getElementById('grid-info');
 const sliceInfoEl = document.getElementById('slice-info');
-const slicePanelEl = document.getElementById('slice-panel');
 
 function connect() {
   const ws = new WebSocket(`ws://${location.host}`);
@@ -403,11 +277,9 @@ function connect() {
         numPrograms = msg.numPrograms;
         tapeSize = msg.tapeSize;
 
-        // Build opcode lookup
         isOpcode.fill(0);
         for (const op of msg.opcodes) isOpcode[op] = 1;
 
-        // Build flat color LUT (256 * 3 bytes)
         colorLUT = new Uint8Array(256 * 3);
         for (let i = 0; i < 256; i++) {
           colorLUT[i*3]   = msg.colorLUT[i][0];
@@ -415,9 +287,11 @@ function connect() {
           colorLUT[i*3+2] = msg.colorLUT[i][2];
         }
 
-        gridInfoEl.textContent = `${gridW} x ${gridH} x ${gridD} = ${numPrograms}`;
+        gridInfoEl.textContent =
+          `${gridW}x${gridH}x${gridD} programs · ${totalVoxels || gridW*gridH*gridD*64} voxels`;
         initMesh(gridW, gridH, gridD, numPrograms);
-        slicePanelEl.classList.toggle('visible', showSlicePanel);
+        gridInfoEl.textContent =
+          `${gridW}x${gridH}x${gridD} programs · ${totalVoxels} voxels`;
       } else if (msg.type === 'stats') {
         epochEl.textContent = msg.epoch.toLocaleString();
         epsEl.textContent = msg.eps;
@@ -472,21 +346,6 @@ document.addEventListener('keydown', (e) => {
       sliceMode = false;
       updateSliceHUD();
       flash('all layers');
-      reapply();
-      break;
-    case 's':
-      showSlicePanel = !showSlicePanel;
-      slicePanelEl.classList.toggle('visible', showSlicePanel);
-      flash(showSlicePanel ? 'slice detail ON' : 'slice detail OFF');
-      if (showSlicePanel && latestTapes) updateSlicePanel(latestTapes);
-      break;
-    case 't':
-      if (e.shiftKey) {
-        alphaThreshold = Math.max(0, alphaThreshold - 0.02);
-      } else {
-        alphaThreshold = Math.min(1, alphaThreshold + 0.02);
-      }
-      flash(`threshold ${alphaThreshold.toFixed(2)}`);
       reapply();
       break;
   }
